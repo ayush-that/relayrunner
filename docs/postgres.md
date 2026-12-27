@@ -1,6 +1,6 @@
 # D1 and Postgres
 
-The app is moving from D1 to Postgres. Until it has, the API's code runs on both, so the switch changes the database and nothing else. Staging runs on Postgres. Production and self-hosted copies still use D1. The plan is in [#1388](https://github.com/relayrunner/relayrunner/issues/1388). Job history already has a Postgres copy of its own, described in [history-database.md](history-database.md).
+The app is moving from D1 to Postgres. Until it has, the API's code runs on both, so the switch changes the database and nothing else. Staging runs on Postgres. Production uses D1 and keeps a copy in Postgres. Self-hosted copies use D1. The plan is in [#1388](https://github.com/relayrunner/relayrunner/issues/1388). Job history already has a Postgres copy of its own, described in [history-database.md](history-database.md).
 
 ## How it works
 
@@ -47,7 +47,7 @@ A write is retried too when Postgres certainly didn't keep it: it never got a co
 
 ## Copying the rows
 
-Where `APP_DATABASE_COPY` is `on` or `closing` and `APP_DB` is bound, a one-minute cron keeps the database the app isn't on a copy of the one it is on ([`src/postgres-copy`](../apps/api/src/postgres-copy/index.ts)). Until the switch it copies D1 to Postgres. Once `APP_DATABASE` is `postgres` it copies Postgres back to D1, so the switch can be undone without losing anything. Only staging has the cron.
+Where `APP_DATABASE_COPY` is `on` or `closing` and `APP_DB` is bound, a one-minute cron keeps the database the app isn't on a copy of the one it is on ([`src/postgres-copy`](../apps/api/src/postgres-copy/index.ts)). Until the switch it copies D1 to Postgres. Once `APP_DATABASE` is `postgres` it copies Postgres back to D1, so the switch can be undone without losing anything.
 
 Both ways work alike:
 
@@ -84,8 +84,8 @@ D1 goes on refusing writes for 15 minutes, because Workers from before the switc
 To go back to D1:
 
 1. Check that the last `postgres_copy.ran` shows no `tablesLeft`, `leftovers` or `missed`. After the switch that takes 15 minutes and one pass over every table.
-2. Set `APP_DATABASE` to `d1` and deploy, without a migration. For a few seconds, a request that reaches a Worker from before can fail.
-3. 15 minutes after `postgres_copy.finished`, unset `APP_DATABASE` and deploy. Until then each new isolate asks Postgres before its first query, so D1 is only up when Postgres is. A Worker with `d1` left over at the next switch to Postgres could also take the app back.
+2. Set `APP_DATABASE` to `d1` and deploy, without a migration. Until Cloudflare has replaced the Workers from before, a request that reaches a new isolate of one fails. That took 7 to 37 seconds on staging.
+3. 15 minutes after `postgres_copy.finished`, unset `APP_DATABASE` and deploy. Until then each new isolate asks Postgres before its first query, so D1 is only up when Postgres is. Always do this before the next switch to Postgres. Otherwise requests fail in the same way then, and a Worker with `d1` left over could take the app back.
 
 [`finishCopyBack`](../apps/api/src/postgres-copy/finish-back.ts) does the rest before the app goes on in D1. It copies most of the last changes, has Postgres refuse writes, copies the ones left, drops the foreign keys, and logs `postgres_copy.finished`. If the copy isn't ready, it logs `postgres_copy.unready`, the app waits, and the copier goes on. Postgres refuses writes from the Workers of before for 15 minutes. Then the copier starts copying D1 to Postgres from the beginning, so the switch can be made again the same way as the first time.
 
