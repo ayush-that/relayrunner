@@ -56,7 +56,7 @@ import {
   windowDays,
   withPrior,
 } from "./report-window.ts";
-import { inWorkspace as machineInWorkspace } from "../machines/machines.ts";
+import { idsInWorkspace as machineIdsInWorkspace } from "../machines/machines.ts";
 import { readJobTypes } from "../ai/job-type.ts";
 
 // The report's shapes live in @relayrunner/api-types, shared with the dashboard.
@@ -757,8 +757,6 @@ export async function machineJobTimes(
   now = Date.now(),
 ): Promise<{ days: number; machines: Record<string, Stat> }> {
   const since = new Date(now - days * DAY_MS);
-  const machines = sql`select ${schema.machine.id} from ${schema.machine}
-    where ${machineInWorkspace(db, workspaceId)}`;
   const rows = await db.all<{
     machine_id: string;
     runs: number;
@@ -768,7 +766,7 @@ export async function machineJobTimes(
     select ${table.machineId} as machine_id, count(*) as runs, sum(${OK}) as successes,
       ${SAMPLES} as samples
     from ${table}
-    where ${machineWindowWhere(workspaceId, machines, since)}
+    where ${machineWindowWhere(workspaceId, machineIdsInWorkspace(db, workspaceId), since)}
     group by ${table.machineId}`);
   return {
     days,
