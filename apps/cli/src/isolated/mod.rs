@@ -205,6 +205,9 @@ pub fn firewall_installed() -> bool {
         .all(|f| Path::new(f).exists())
 }
 
+/// How big `isolated.log` gets before it's rotated.
+const LOG_BYTES: u64 = 5 << 20;
+
 /// A file recording what the VMs did, to share when something goes wrong. Never a job's output or
 /// its JIT config. The home folder becomes `~`.
 #[derive(Debug, Clone)]
@@ -217,7 +220,8 @@ impl DebugLog {
         let log = DebugLog {
             path: home.join("isolated.log"),
         };
-        let _ = std::fs::remove_file(&log.path);
+        // The last run's is kept, for when it's why someone started this one.
+        crate::tidy::rotate(&log.path, 0);
         log.write(&format!(
             "relayrunner {} (rust), {} {}",
             crate::VERSION,
@@ -227,7 +231,12 @@ impl DebugLog {
         log
     }
 
+    /// Keeps the last LOG_BYTES or so, in this file and `isolated.1.log`.
     pub fn write(&self, text: &str) {
+        // One job at a time, so two can't both rotate it.
+        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _writing = WRITING.lock();
+        crate::tidy::rotate(&self.path, LOG_BYTES);
         let home = std::env::var("HOME").unwrap_or_default();
         let mut text = text.trim_end().to_string();
         if !home.is_empty() {
@@ -550,6 +559,42 @@ pub async fn prepare(options: Prepare<'_>) -> Result<Isolation, Error> {
     })
 }
 
+/// Deletes job VMs that have stopped but are still there, disk and all, which a `connect` or a
+/// computer that crashed can leave. Without --force, one that's still running a job stays. Call it
+/// before going online, since one just made for a job hasn't started yet either. It returns once it
+/// knows which to delete, and deletes them in the background.
+pub async fn remove_stopped(isolation: &Isolation) {
+    let docker = isolation.sandbox.is_some();
+    let (list, delete): (&[&str], _) = if docker {
+        (&["ps", "--all", "--format", "{{.Names}}"], "rm")
+    } else {
+        (&["list", "--all", "--quiet"], "delete")
+    };
+    let listed = tokio::time::timeout(DELETE_LIMIT, call(list, None, false)).await;
+    let Ok((Some(0), listed)) = listed else {
+        return;
+    };
+    let names: Vec<String> = listed
+        .lines()
+        .map(str::trim)
+        .filter(|n| is_job_vm(n))
+        .map(str::to_owned)
+        .collect();
+    let debug = isolation.debug.clone();
+    tokio::spawn(async move {
+        for name in names {
+            let args = [delete, name.as_str()];
+            let _ = tokio::time::timeout(DELETE_LIMIT, call(&args, Some(&debug), false)).await;
+        }
+    });
+}
+
+/// Whether `container_name` made this name, from a route id.
+fn is_job_vm(name: &str) -> bool {
+    name.strip_prefix("relayrunner-")
+        .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn network_name(slot: u32) -> String {
     format!("{NETWORK_PREFIX}{slot}")
 }
@@ -855,6 +900,19 @@ async fn call(args: &[&str], debug: Option<&DebugLog>, quiet: bool) -> (Option<i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_its_own_vms() {
+        assert!(is_job_vm(&container_name("66c487264dc8")));
+        for other in [
+            "relayrunner-db",
+            "relayrunner-1",
+            "postgres",
+            "66c487264dc8",
+        ] {
+            assert!(!is_job_vm(other));
+        }
+    }
 
     #[test]
     fn tags_job_images_by_what_builds_them() {
