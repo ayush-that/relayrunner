@@ -27,6 +27,10 @@ const NO_DNS: i32 = 3;
 /// What `relayrunner firewall on` installs.
 pub const RULES_FILE: &str = "/etc/pf.anchors/app.relayrunner";
 pub const DAEMON_FILE: &str = "/Library/LaunchDaemons/app.relayrunner.firewall.plist";
+/// The images `prepare` got, under ~/.relayrunner.
+const IMAGES_FILE: &str = "isolated-images.json";
+/// Left by a "no" to `offer_setup`, under ~/.relayrunner.
+const DECLINED_FILE: &str = "isolation-declined";
 /// Each slot's VMs get a network of their own, and Apple's tool keeps networks apart, so a job
 /// can't reach another job running at the same time. Slot n gets 192.168.(64 + n).0/24 and
 /// fd72:656c:6179:n::/64, so every job network sits in `JOB_NETWORKS` and `JOB_NETWORKS_V6`, and
@@ -122,11 +126,35 @@ pub async fn state() -> State {
     }
 }
 
+/// Starts Apple's container tool without asking on a Mac that has run jobs in VMs before. It's
+/// stopped after a restart, and the Mac app has no terminal to ask in.
+pub async fn start_again() {
+    let home = crate::credentials::home();
+    if !cfg!(target_os = "macos")
+        || crate::ui::can_ask()
+        || !should_start_again(&home, state().await)
+    {
+        return;
+    }
+    crate::events::log("Starting Apple's container tool, so jobs run in VMs…");
+    let (code, output) = call(&["system", "start"], None, false).await;
+    if code != Some(0) {
+        crate::ui::warn(&format!(
+            "Could not start Apple's container tool: {}",
+            output.trim()
+        ));
+    }
+}
+
+fn should_start_again(home: &Path, state: State) -> bool {
+    state == State::Stopped && home.join(IMAGES_FILE).exists() && !home.join(DECLINED_FILE).exists()
+}
+
 /// When `connect` finds isolation not set up and someone is at the terminal, offers to set it up
 /// there and then. A "no" is remembered, so later runs only warn; `relayrunner sandbox setup` on
 /// Linux, or starting Apple's container tool on a Mac, still sets it up any time.
 pub async fn offer_setup(state: State) -> State {
-    let declined = crate::credentials::home().join("isolation-declined");
+    let declined = crate::credentials::home().join(DECLINED_FILE);
     let linux = cfg!(target_os = "linux");
     if !crate::ui::can_ask() || declined.exists() || unsupported_reason().await.is_some() {
         return state;
@@ -525,13 +553,15 @@ pub async fn prepare(options: Prepare<'_>) -> Result<Isolation, Error> {
     let mut in_use = vec![base.clone(), image.clone()];
     in_use.extend(options.keep.iter().cloned());
     prune(
-        &options.home.join("isolated-images.json"),
+        &options.home.join(IMAGES_FILE),
         &in_use,
         &mine,
         debug,
         options.log,
     )
     .await;
+    // Jobs run in VMs now, so an earlier "no" to them is out of date.
+    let _ = std::fs::remove_file(options.home.join(DECLINED_FILE));
     let networks = slot_networks(options.slots, sandbox.is_some(), debug, options.log).await;
     let cores = crate::sys::cpu_count();
     let (cpus, memory_gb) = vm_size(
@@ -920,6 +950,20 @@ mod tests {
         let base = "ghcr.io/actions/actions-runner:2.330.0";
         assert_eq!(job_image(base, true), "relayrunner-runner:7813bfa64410");
         assert_eq!(job_image(base, false), "relayrunner-runner:54801f160fea");
+    }
+
+    #[test]
+    fn starts_the_tool_again_only_where_jobs_ran_in_vms() {
+        let home = std::env::temp_dir().join(format!("rr-start-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&home).unwrap();
+        // Never used VMs.
+        assert!(!should_start_again(&home, State::Stopped));
+        std::fs::write(home.join(IMAGES_FILE), "[]").unwrap();
+        assert!(should_start_again(&home, State::Stopped));
+        assert!(!should_start_again(&home, State::Ready));
+        std::fs::write(home.join(DECLINED_FILE), "").unwrap();
+        assert!(!should_start_again(&home, State::Stopped));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
