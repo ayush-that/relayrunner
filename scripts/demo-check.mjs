@@ -138,6 +138,17 @@ async function check(context, address) {
     return root.scrollWidth - root.clientWidth;
   });
   if (overflow > 0) found.add(`overflows a phone by ${overflow}px`);
+  // The order clips its contents, so an offscreen button wouldn't widen the page.
+  if (new URL(page.url()).pathname === "/demo/router") {
+    const fits = await page.getByRole("list", { name: "Runner order" }).evaluate((order) => {
+      const bounds = order.getBoundingClientRect();
+      return [...order.querySelectorAll("button")].every((button) => {
+        const { left, right } = button.getBoundingClientRect();
+        return left >= bounds.left && right <= bounds.right;
+      });
+    });
+    if (!fits) found.add("clips runner controls on a phone");
+  }
   for (const problem of found) problems.push(`${address} ${problem}`);
   await page.close();
 }
